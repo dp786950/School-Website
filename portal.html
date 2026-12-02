@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Portal | Bright Future JHS</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="portal.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<script src="supabase.js"></script>
+</head>
+<body class="portal">
+<div class="pbar"><b>Bright Future JHS Portal</b><button class="btn sm hide" id="out" type="button">Sign out</button></div>
+<main class="pwrap" id="app"></main>
+<div id="slip"></div>
+<script>
+(() => {
+const $ = s => document.querySelector(s), sb = window.sb, C = window.BFJHS_CONFIG, app = $('#app');
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const day = d => new Date(d + (d.length === 10 ? 'T00:00' : '')).toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric'});
+const msg = (t, h) => { app.innerHTML = `<div class="card"><p class="note">${t}</p></div>`; };
+
+if (!sb) { msg('The portal is not configured yet. Add the Supabase URL and anon key to supabase.js.'); return; }
+
+let idle;
+const arm = () => { clearTimeout(idle); idle = setTimeout(() => sb.auth.signOut(), C.IDLE_MINUTES * 60000); };
+['click', 'keydown', 'touchstart'].forEach(e => addEventListener(e, () => { if (!$('#out').classList.contains('hide')) arm(); }));
+$('#out').onclick = () => sb.auth.signOut();
+
+function tabs(f) {
+  const t = $('#tabs');
+  t.onclick = e => { const b = e.target.closest('button'); if (!b) return; t.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); f(b.dataset.t); };
+  f(t.querySelector('.on').dataset.t);
+}
+
+function login() {
+  app.innerHTML = `<form class="card auth" id="lf"><h2>Sign in</h2>
+    <p class="note">Students: enter your Student ID. Teachers: enter your email address.</p>
+    <label>Student ID or email<input id="u" required autocomplete="username"></label>
+    <label>Password<div class="pw"><input id="p" type="password" required autocomplete="current-password"><button type="button" id="eye" aria-label="Show or hide password">👁</button></div></label>
+    <button class="btn" id="go"><span class="spin"></span> Sign in</button><div class="msg-e" id="err" role="alert"></div></form>`;
+  $('#eye').onclick = () => { const p = $('#p'); p.type = p.type === 'password' ? 'text' : 'password'; };
+  $('#lf').onsubmit = async e => {
+    e.preventDefault(); const b = $('#go'), v = $('#u').value.trim();
+    b.classList.add('busy'); b.disabled = true;
+    const email = v.includes('@') ? v : v.toLowerCase() + '@' + C.STUDENT_EMAIL_DOMAIN;
+    const { error } = await sb.auth.signInWithPassword({ email, password: $('#p').value });
+    b.classList.remove('busy'); b.disabled = false;
+    if (error) $('#err').textContent = 'Sign in failed. Check your ID or email and your password.';
+  };
+}
+
+async function route(session) {
+  if (!session) { $('#out').classList.add('hide'); clearTimeout(idle); login(); return; }
+  $('#out').classList.remove('hide'); arm();
+  const { data: p } = await sb.from('profiles').select('role').eq('id', session.user.id).maybeSingle();
+  if (p?.role === 'teacher') teacher();
+  else if (p?.role === 'admin') msg('You are signed in as an administrator. Manage school data in the Supabase dashboard.');
+  else student();
+}
+
+/* ---------- Student ---------- */
+async function student() {
+  const [st, sum] = await Promise.all([
+    sb.from('students').select('student_id,full_name,photo_url,academic_year,classes(name)').maybeSingle(),
+    sb.rpc('my_exam_summary')]);
+  const s = st.data, ex = sum.data || [], l = ex[0];
+  if (!s) return msg('Your login is not linked to a student record yet. Please contact the school office.');
+  app.innerHTML = `<div class="top"><div class="who">
+    ${s.photo_url ? `<img class="av" src="${esc(s.photo_url)}" alt="">` : `<div class="av">${esc(s.full_name[0])}</div>`}
+    <div><h2>${esc(s.full_name)}</h2><p>${esc(s.student_id)}, ${esc(s.classes?.name)}, ${esc(s.academic_year)}</p></div></div></div>
+    <div class="kp"><div><span>Latest average</span><b>${l ? l.average : '-'}</b></div>
+    <div><span>Class position</span><b>${l ? l.class_position + ' of ' + l.class_size : '-'}</b></div>
+    <div><span>Exams recorded</span><b>${ex.length}</b></div></div>
+    <div class="tabs" id="tabs"><button data-t="r" class="on">Results</button><button data-t="n">Announcements</button><button data-t="c">Calendar</button></div>
+    <div id="pane"></div>`;
+  tabs(t => ({ r: () => results(s, ex), n: news, c: cal })[t]());
+}
+
+async function results(s, ex) {
+  const pane = $('#pane');
+  if (!ex.length) { pane.innerHTML = '<p class="note">No results have been published yet.</p>'; return; }
+  pane.innerHTML = `<div class="card"><div class="tb"><select id="ex" aria-label="Exam">${ex.map(e =>
+    `<option value="${e.exam_id}">${esc(e.exam_name)}, ${esc(e.term)} ${esc(e.academic_year)}</option>`).join('')}</select>
+    <button class="btn sm" id="pr" type="button">Print slip</button></div><div class="tw" id="rt"></div></div>`;
+  const show = async () => {
+    const id = +$('#ex').value, e = ex.find(x => x.exam_id === id);
+    const { data, error } = await sb.from('results').select('class_score,exam_score,total,grade,remarks,subjects(name)').eq('exam_id', id);
+    if (error) { $('#rt').innerHTML = '<p class="msg-e">Could not load results. Try again.</p>'; return; }
+    data.sort((a, b) => a.subjects.name.localeCompare(b.subjects.name));
+    const h = `<table><thead><tr><th>Subject</th><th>Class /30</th><th>Exam /70</th><th>Total</th><th>Grade</th><th>Remarks</th></tr></thead><tbody>${data.map(r =>
+      `<tr><td>${esc(r.subjects.name)}</td><td>${r.class_score}</td><td>${r.exam_score}</td>
+      <td><div class="meter"><i style="width:${r.total}%"></i></div>${r.total}</td><td><span class="gp">${esc(r.grade)}</span></td><td>${esc(r.remarks)}</td></tr>`).join('')}</tbody></table>
+      <p class="note">Total ${e.total}. Average ${e.average}. Position ${e.class_position} of ${e.class_size}.</p>`;
+    $('#rt').innerHTML = h;
+    $('#slip').innerHTML = `<h2>Bright Future JHS</h2><p>${esc(s.full_name)} (${esc(s.student_id)}), ${esc(s.classes?.name)}<br>${esc(e.exam_name)}, ${esc(e.term)} ${esc(e.academic_year)}</p>${h}`;
+  };
+  $('#ex').onchange = show; $('#pr').onclick = () => print(); show();
+}
+
+async function news() {
+  const { data } = await sb.from('announcements').select('title,body,category,published_at').order('published_at', { ascending: false }).limit(30);
+  $('#pane').innerHTML = data?.length ? data.map(a => `<div class="card mt"><span class="gp">${esc(a.category)}</span>
+    <h3>${esc(a.title)}</h3><p class="note">${day(a.published_at)}</p><p>${esc(a.body)}</p></div>`).join('') : '<p class="note">No announcements right now.</p>';
+}
+
+async function cal() {
+  const today = new Date().toISOString().slice(0, 10);
+  const { data } = await sb.from('calendar_events').select('title,starts_on,ends_on,kind,description').gte('starts_on', today).order('starts_on').limit(40);
+  $('#pane').innerHTML = data?.length ? `<div class="card tw"><table><thead><tr><th>Date</th><th>Event</th><th>Type</th></tr></thead><tbody>${data.map(c =>
+    `<tr><td>${day(c.starts_on)}${c.ends_on ? ' to ' + day(c.ends_on) : ''}</td><td>${esc(c.title)}<br><small>${esc(c.description)}</small></td><td>${esc(c.kind)}</td></tr>`).join('')}</tbody></table></div>`
+    : '<p class="note">No upcoming events.</p>';
+}
+
+/* ---------- Teacher ---------- */
+async function teacher() {
+  const { data: t } = await sb.from('teachers').select('full_name,subject_id,class_id,subjects(name),classes(name)').maybeSingle();
+  if (!t || !t.class_id || !t.subject_id) return msg('Your teacher account has no class or subject assigned yet. Please contact the school office.');
+  const [ss, es] = await Promise.all([
+    sb.from('students').select('id,student_id,full_name').eq('class_id', t.class_id).eq('status', 'active').order('full_name'),
+    sb.from('exams').select('id,name,term,academic_year').order('id', { ascending: false })]);
+  const studs = ss.data || [], exams = es.data || [];
+  if (!exams.length) return msg('No exams exist yet. Ask the office to add one.');
+  app.innerHTML = `<div class="top"><div class="who"><div class="av">${esc(t.full_name[0])}</div>
+    <div><h2>${esc(t.full_name)}</h2><p>${esc(t.subjects?.name)}, ${esc(t.classes?.name)}</p></div></div></div>
+    <div class="card"><div class="tb"><select id="ex" aria-label="Exam">${exams.map(e => `<option value="${e.id}">${esc(e.name)}, ${esc(e.term)} ${esc(e.academic_year)}</option>`).join('')}</select>
+    <button class="btn sm" id="sv" type="button">Save scores</button><span id="sm" role="status"></span></div>
+    <div class="tw"><table><thead><tr><th>Student</th><th>Class /30</th><th>Exam /70</th><th>Remarks</th></tr></thead><tbody>${studs.map(s =>
+      `<tr data-s="${s.id}"><td>${esc(s.full_name)}<br><small>${esc(s.student_id)}</small></td>
+      <td><input class="cs" type="number" min="0" max="30" step="0.01" aria-label="Class score for ${esc(s.full_name)}"></td>
+      <td><input class="es" type="number" min="0" max="70" step="0.01" aria-label="Exam score for ${esc(s.full_name)}"></td>
+      <td><input class="rm" maxlength="80" aria-label="Remarks for ${esc(s.full_name)}"></td></tr>`).join('')}</tbody></table></div></div>`;
+  const rows = () => [...document.querySelectorAll('tr[data-s]')];
+  const load = async () => {
+    rows().forEach(r => r.querySelectorAll('input').forEach(i => i.value = ''));
+    const { data } = await sb.from('results').select('student_id,class_score,exam_score,remarks').eq('exam_id', +$('#ex').value).eq('subject_id', t.subject_id);
+    (data || []).forEach(d => { const r = document.querySelector(`tr[data-s="${d.student_id}"]`); if (!r) return;
+      r.querySelector('.cs').value = d.class_score; r.querySelector('.es').value = d.exam_score; r.querySelector('.rm').value = d.remarks || ''; });
+  };
+  $('#ex').onchange = load; load();
+  $('#sv').onclick = async () => {
+    const out = [];
+    for (const r of rows()) {
+      const cs = r.querySelector('.cs').value, es = r.querySelector('.es').value;
+      if (cs === '' && es === '') continue;
+      const name = r.querySelector('td').firstChild.textContent;
+      if (cs === '' || es === '' || +cs < 0 || +cs > 30 || +es < 0 || +es > 70) { $('#sm').textContent = `Check scores for ${name}: class 0 to 30, exam 0 to 70.`; return; }
+      out.push({ student_id: r.dataset.s, exam_id: +$('#ex').value, subject_id: t.subject_id, class_score: +cs, exam_score: +es, remarks: r.querySelector('.rm').value.trim() || null });
+    }
+    if (!out.length) { $('#sm').textContent = 'Enter at least one score.'; return; }
+    $('#sv').disabled = true;
+    const { error } = await sb.from('results').upsert(out, { onConflict: 'student_id,exam_id,subject_id' });
+    $('#sv').disabled = false;
+    $('#sm').textContent = error ? 'Could not save. Check your connection and try again.' : `Saved ${out.length} students.`;
+  };
+}
+
+sb.auth.onAuthStateChange((ev, session) => { if (ev === 'TOKEN_REFRESHED') return; setTimeout(() => route(session), 0); });
+})();
+</script>
+</body>
+</html>
